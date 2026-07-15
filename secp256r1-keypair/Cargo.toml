@@ -1,0 +1,28 @@
+[package]
+name = "solana-secp256r1-keypair"
+description = "Concrete implementation of a Solana `Signer` for native secp256r1 (P-256) signers."
+version = "0.1.0"
+rust-version = { workspace = true }
+authors = { workspace = true }
+repository = { workspace = true }
+homepage = { workspace = true }
+license = { workspace = true }
+edition = { workspace = true }
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
+all-features = true
+rustdoc-args = ["--cfg=docsrs"]
+
+[features]
+openssl-vendored = ["openssl/vendored"]
+
+[dependencies]
+openssl = { workspace = true }
+solana-address = { workspace = true }
+solana-secp256r1-program = { workspace = true }
+solana-signature = { workspace = true }
+solana-signer = { workspace = true }
+
+[lints]
+workspace = true

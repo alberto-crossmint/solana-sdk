@@ -81,6 +81,7 @@ members = [
     "sdk-wasm-js-tests",
     "secp256k1-program",
     "secp256k1-recover",
+    "secp256r1-keypair",
     "secp256r1-program",
     "seed-derivable",
     "seed-phrase",
@@ -309,6 +310,7 @@ solana-sdk-macro = { path = "sdk-macro", version = "3.0.1" }
 solana-sdk-wasm-js = { path = "sdk-wasm-js", version = "2.0.0" }
 solana-secp256k1-program = { path = "secp256k1-program", version = "3.0.0" }
 solana-secp256k1-recover = { path = "secp256k1-recover", version = "3.0.0" }
+solana-secp256r1-keypair = { path = "secp256r1-keypair", version = "0.1.0" }
 solana-secp256r1-program = { path = "secp256r1-program", version = "3.0.0", default-features = false }
 solana-seed-derivable = { path = "seed-derivable", version = "3.0.0" }
 solana-seed-phrase = { path = "seed-phrase", version = "3.0.0" }

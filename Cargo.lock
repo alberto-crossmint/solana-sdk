@@ -4443,6 +4443,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "solana-secp256r1-keypair"
+version = "0.1.0"
+dependencies = [
+ "openssl",
+ "solana-address",
+ "solana-secp256r1-program",
+ "solana-signature",
+ "solana-signer",
+]
+
+[[package]]
 name = "solana-secp256r1-program"
 version = "3.0.0"
 dependencies = [
