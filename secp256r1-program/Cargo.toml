@@ -22,6 +22,7 @@ openssl-vendored = ["openssl/vendored"]
 [dependencies]
 bytemuck = { workspace = true, features = ["derive"] }
 solana-sdk-ids = { workspace = true }
+solana-sha256-hasher = { workspace = true, features = ["sha2"] }
 
 [target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "solana")))'.dependencies]
 openssl = { workspace = true }
