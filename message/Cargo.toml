@@ -74,6 +74,7 @@ solana-instruction = { workspace = true, features = ["borsh"] }
 solana-instruction-error = { workspace = true }
 solana-message = { path = ".", features = ["dev-context-only-utils"] }
 solana-nonce = { workspace = true }
+solana-secp256r1-program = { workspace = true }
 solana-system-interface = { workspace = true, features = ["bincode"] }
 static_assertions = { workspace = true }
 

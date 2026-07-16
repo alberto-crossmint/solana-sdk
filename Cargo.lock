@@ -4008,6 +4008,7 @@ dependencies = [
  "solana-nonce",
  "solana-sanitize",
  "solana-sdk-ids",
+ "solana-secp256r1-program",
  "solana-short-vec",
  "solana-system-interface",
  "solana-transaction-error",
