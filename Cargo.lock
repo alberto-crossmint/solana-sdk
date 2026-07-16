@@ -4814,6 +4814,8 @@ dependencies = [
  "solana-pubkey",
  "solana-sanitize",
  "solana-sdk-ids",
+ "solana-secp256r1-keypair",
+ "solana-secp256r1-program",
  "solana-sha256-hasher",
  "solana-short-vec",
  "solana-signature",

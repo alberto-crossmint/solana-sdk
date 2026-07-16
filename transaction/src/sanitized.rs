@@ -7,7 +7,7 @@ use {
         legacy,
         v0::{self, LoadedAddresses},
         v1::{self, CachedMessage},
-        AddressLoader, LegacyMessage, SanitizedMessage, SanitizedVersionedMessage,
+        v2, AddressLoader, LegacyMessage, SanitizedMessage, SanitizedVersionedMessage,
         VersionedMessage,
     },
     solana_signature::Signature,
@@ -81,6 +81,9 @@ impl SanitizedTransaction {
             }
             VersionedMessage::V1(message) => {
                 SanitizedMessage::V1(CachedMessage::new(message, reserved_account_keys))
+            }
+            VersionedMessage::V2(message) => {
+                SanitizedMessage::V2(v2::CachedMessage::new(message, reserved_account_keys))
             }
         };
 
@@ -218,6 +221,10 @@ impl SanitizedTransaction {
                 message: VersionedMessage::V1(v1::Message::clone(&sanitized_msg.message)),
                 signatures,
             },
+            SanitizedMessage::V2(sanitized_msg) => VersionedTransaction {
+                message: VersionedMessage::V2(v2::Message::clone(&sanitized_msg.message)),
+                signatures,
+            },
         }
     }
 
@@ -256,7 +263,9 @@ impl SanitizedTransaction {
     /// Return the list of addresses loaded from on-chain address lookup tables
     pub fn get_loaded_addresses(&self) -> LoadedAddresses {
         match &self.message {
-            SanitizedMessage::Legacy(_) | SanitizedMessage::V1(_) => LoadedAddresses::default(),
+            SanitizedMessage::Legacy(_) | SanitizedMessage::V1(_) | SanitizedMessage::V2(_) => {
+                LoadedAddresses::default()
+            }
             SanitizedMessage::V0(message) => LoadedAddresses::clone(&message.loaded_addresses),
         }
     }
@@ -274,6 +283,7 @@ impl SanitizedTransaction {
             SanitizedMessage::Legacy(legacy_message) => legacy_message.message.serialize(),
             SanitizedMessage::V0(loaded_msg) => loaded_msg.message.serialize(),
             SanitizedMessage::V1(cached_msg) => cached_msg.message.serialize(),
+            SanitizedMessage::V2(cached_msg) => cached_msg.message.serialize(),
         }
     }
 
@@ -281,11 +291,24 @@ impl SanitizedTransaction {
     /// Verify the transaction signatures
     pub fn verify(&self) -> TransactionResult<()> {
         let message_bytes = self.message_data();
+        let v2_message = match &self.message {
+            SanitizedMessage::V2(cached_msg) => Some(cached_msg.message.as_ref()),
+            _ => None,
+        };
         if self
             .signatures
             .iter()
             .zip(self.message.account_keys().iter())
-            .map(|(signature, pubkey)| signature.verify(pubkey.as_ref(), &message_bytes))
+            .enumerate()
+            .map(|(index, (signature, pubkey))| {
+                crate::signer_verify::verify_signature_for_signer(
+                    v2_message,
+                    index,
+                    signature,
+                    pubkey,
+                    &message_bytes,
+                )
+            })
             .any(|verified| !verified)
         {
             Err(TransactionError::SignatureFailure)
@@ -331,7 +354,9 @@ mod tests {
         alloc::vec,
         solana_instruction::{AccountMeta, Instruction},
         solana_keypair::Keypair,
-        solana_message::{MessageHeader, SimpleAddressLoader},
+        solana_message::{
+            compiled_instruction::CompiledInstruction, MessageHeader, SimpleAddressLoader,
+        },
         solana_signer::Signer,
         solana_vote_interface::{instruction, state::Vote},
     };
@@ -485,5 +510,74 @@ mod tests {
         assert_eq!(signed_bytes[0], solana_message::v1::V1_PREFIX);
 
         sanitized.verify().unwrap();
+    }
+
+    #[test]
+    fn test_verify_v2_message_with_secp256r1_signer() {
+        use solana_secp256r1_keypair::Secp256r1Keypair;
+
+        let payer = Secp256r1Keypair::new();
+        let program_id = Address::new_unique();
+        let message = v2::Message {
+            header: MessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            signer_algorithms: vec![solana_message::v2::SECP256R1_ALGORITHM_ID],
+            config: v1::TransactionConfig::default(),
+            lifetime_specifier: Hash::new_unique(),
+            account_keys: vec![payer.pubkey(), program_id],
+            instructions: vec![CompiledInstruction {
+                program_id_index: 1,
+                accounts: vec![0],
+                data: vec![1, 2, 3],
+            }],
+            carried_keys: vec![payer.compressed_pubkey()],
+        };
+        let versioned_tx =
+            VersionedTransaction::try_new(VersionedMessage::V2(message), &[&payer]).unwrap();
+
+        let sanitized = SanitizedTransaction::try_create(
+            versioned_tx,
+            MessageHash::Compute,
+            None,
+            SimpleAddressLoader::Disabled,
+            &HashSet::default(),
+        )
+        .unwrap();
+
+        // The signed bytes must begin with the V2 version prefix.
+        let signed_bytes = sanitized.message_data();
+        assert_eq!(signed_bytes[0], solana_message::v2::V2_PREFIX);
+
+        sanitized.verify().unwrap();
+
+        // A V2 transaction round-trips losslessly through the ledger
+        // representation (carried keys included).
+        let roundtrip = sanitized.to_versioned_transaction();
+        assert_eq!(
+            roundtrip.version(),
+            crate::versioned::TransactionVersion::Number(2)
+        );
+        roundtrip.verify_and_hash_message().unwrap();
+
+        // Corrupting a signature makes verification fail.
+        let mut bad = roundtrip;
+        let mut bytes: [u8; 64] = bad.signatures[0].as_ref().try_into().unwrap();
+        bytes[5] ^= 0x40;
+        bad.signatures[0] = Signature::from(bytes);
+        let bad_sanitized = SanitizedTransaction::try_create(
+            bad,
+            MessageHash::Compute,
+            None,
+            SimpleAddressLoader::Disabled,
+            &HashSet::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            bad_sanitized.verify(),
+            Err(TransactionError::SignatureFailure)
+        );
     }
 }

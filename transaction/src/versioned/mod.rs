@@ -69,7 +69,7 @@ impl TransactionVersion {
     feature = "frozen-abi",
     derive(AbiExample, StableAbi),
     frozen_abi(
-        abi_digest = "DFvqfzN7BvZXod7qDFqR2g3Qo6fXvHNtghaxyAgmuhJX",
+        abi_digest = "5Jn2rQX9gjJy3Q3manwq5rNH42k2PZrsi8wkez5bk1w9",
         abi_serializer = "wincode",
         test_roundtrip = "eq_and_wire"
     )
@@ -114,7 +114,7 @@ impl solana_frozen_abi::rand::prelude::Distribution<VersionedTransaction>
             solana_address::Address,
             solana_frozen_abi::stable_abi::StableAbi,
             solana_message::{
-                compiled_instruction::CompiledInstruction, v0, v1, Message as LegacyMessage,
+                compiled_instruction::CompiledInstruction, v0, v1, v2, Message as LegacyMessage,
                 MessageHeader, MESSAGE_VERSION_PREFIX,
             },
         };
@@ -122,11 +122,11 @@ impl solana_frozen_abi::rand::prelude::Distribution<VersionedTransaction>
         let header = MessageHeader::random(rng);
         let legacy_representable = header.num_required_signatures & MESSAGE_VERSION_PREFIX == 0;
 
-        // 0 = legacy, 1 = v0, 2 = v1.
+        // 0 = legacy, 1 = v0, 2 = v1, 3 = v2.
         let version = if legacy_representable {
-            rng.random_range(0u8..3)
+            rng.random_range(0u8..4)
         } else {
-            rng.random_range(1u8..3)
+            rng.random_range(1u8..4)
         };
 
         // `Vec` has several context-specific `StableAbi` impls, so the element
@@ -164,6 +164,38 @@ impl solana_frozen_abi::rand::prelude::Distribution<VersionedTransaction>
                         lifetime_specifier: StableAbi::random(rng),
                         account_keys: <Vec<Address> as StableAbi>::random(rng),
                         instructions: <Vec<CompiledInstruction> as StableAbi>::random(rng),
+                    }),
+                    signatures,
+                )
+            }
+            3 => {
+                let signatures = (0..header.num_required_signatures)
+                    .map(|_| Signature::random(rng))
+                    .collect();
+                // The wire format couples the carried-key region to the
+                // algorithm tags: one tag (0 or 1) per required signer, and
+                // exactly one 33-byte key per tag-1 signer.
+                let signer_algorithms: Vec<u8> = (0..header.num_required_signatures)
+                    .map(|_| rng.random_range(0u8..2))
+                    .collect();
+                let carried_keys = signer_algorithms
+                    .iter()
+                    .filter(|algorithm| **algorithm == v2::SECP256R1_ALGORITHM_ID)
+                    .map(|_| {
+                        let mut key = [0u8; v2::SECP256R1_CARRIED_KEY_SIZE];
+                        rng.fill(&mut key[..]);
+                        key
+                    })
+                    .collect();
+                (
+                    VersionedMessage::V2(v2::Message {
+                        header,
+                        signer_algorithms,
+                        config: StableAbi::random(rng),
+                        lifetime_specifier: StableAbi::random(rng),
+                        account_keys: <Vec<Address> as StableAbi>::random(rng),
+                        instructions: <Vec<CompiledInstruction> as StableAbi>::random(rng),
+                        carried_keys,
                     }),
                     signatures,
                 )
@@ -278,6 +310,7 @@ impl VersionedTransaction {
             VersionedMessage::Legacy(_) => TransactionVersion::LEGACY,
             VersionedMessage::V0(_) => TransactionVersion::Number(0),
             VersionedMessage::V1(_) => TransactionVersion::Number(1),
+            VersionedMessage::V2(_) => TransactionVersion::Number(2),
         }
     }
 
@@ -318,10 +351,23 @@ impl VersionedTransaction {
 
     #[cfg(feature = "verify")]
     fn _verify_with_results(&self, message_bytes: &[u8]) -> Vec<bool> {
+        let v2_message = match &self.message {
+            VersionedMessage::V2(message) => Some(message),
+            _ => None,
+        };
         self.signatures
             .iter()
             .zip(self.message.static_account_keys().iter())
-            .map(|(signature, pubkey)| signature.verify(pubkey.as_ref(), message_bytes))
+            .enumerate()
+            .map(|(index, (signature, pubkey))| {
+                crate::signer_verify::verify_signature_for_signer(
+                    v2_message,
+                    index,
+                    signature,
+                    pubkey,
+                    message_bytes,
+                )
+            })
             .collect()
     }
 
@@ -357,9 +403,9 @@ unsafe impl<C: Config> SchemaWrite<C> for VersionedTransaction {
                     )? + <VersionedMessage as SchemaWrite<C>>::size_of(&src.message)?,
                 )
             }
-            VersionedMessage::V1(_) => Ok(
-                // V1 transasction signatures are written as a fixed length array
-                // without a length prefix.
+            VersionedMessage::V1(_) | VersionedMessage::V2(_) => Ok(
+                // V1/V2 transaction signatures are written as a fixed length
+                // array without a length prefix.
                 <VersionedMessage as SchemaWrite<C>>::size_of(&src.message)?
                     + src.signatures.len() * SIGNATURE_SIZE,
             ),
@@ -377,7 +423,7 @@ unsafe impl<C: Config> SchemaWrite<C> for VersionedTransaction {
                 )?;
                 <VersionedMessage as SchemaWrite<C>>::write(writer, &src.message)
             }
-            VersionedMessage::V1(_) => {
+            VersionedMessage::V1(_) | VersionedMessage::V2(_) => {
                 <VersionedMessage as SchemaWrite<C>>::write(&mut writer, &src.message)?;
                 unsafe {
                     writer
@@ -404,7 +450,7 @@ unsafe impl<'de, C: Config> SchemaRead<'de, C> for VersionedTransaction {
         // - For `V1` messages, the first byte is the message version byte, which is always
         //   `> 128` and the top bit is always `1`.
 
-        use solana_message::v1::V1_PREFIX;
+        use solana_message::{v1::V1_PREFIX, v2::V2_PREFIX};
         let discriminator = reader.take_byte()?;
 
         if discriminator & MESSAGE_VERSION_PREFIX == 0 {
@@ -429,8 +475,9 @@ unsafe impl<'de, C: Config> SchemaRead<'de, C> for VersionedTransaction {
                 signatures,
                 message,
             });
-        } else if discriminator == V1_PREFIX {
-            // V1 transaction
+        } else if discriminator == V1_PREFIX || discriminator == V2_PREFIX {
+            // V1 or V2 transaction: both place the message first and append
+            // the signatures as a fixed-length array sized by the header.
 
             let message = <VersionedMessage as SchemaReadContext<C, _>>::get_with_context(
                 // `discriminator` is the already-consumed first byte of the serialized
@@ -439,8 +486,13 @@ unsafe impl<'de, C: Config> SchemaRead<'de, C> for VersionedTransaction {
                 reader.by_ref(),
             )?;
 
-            // validate that we got a V1 message
-            if !matches!(message, VersionedMessage::V1(_)) {
+            // validate that the parsed message matches the discriminator
+            let version_matches = match &message {
+                VersionedMessage::V1(_) => discriminator == V1_PREFIX,
+                VersionedMessage::V2(_) => discriminator == V2_PREFIX,
+                _ => false,
+            };
+            if !version_matches {
                 return Err(ReadError::Custom("invalid message version"));
             }
 
@@ -890,6 +942,265 @@ mod tests {
             assert_eq!(msg, "invalid message version");
         } else {
             panic!("Deserialization should not succeed with a V1 message in Legacy/V0 format")
+        }
+    }
+
+    mod v2_transactions {
+        use {
+            super::*,
+            solana_message::v2::{self, ED25519_ALGORITHM_ID, SECP256R1_ALGORITHM_ID, V2_PREFIX},
+            solana_presigner::Presigner,
+            solana_secp256r1_keypair::Secp256r1Keypair,
+        };
+
+        /// A V2 message paid by (and requiring only) the given secp256r1 signer.
+        fn p256_paid_message(payer: &Secp256r1Keypair) -> v2::Message {
+            v2::Message {
+                header: MessageHeader {
+                    num_required_signatures: 1,
+                    num_readonly_signed_accounts: 0,
+                    num_readonly_unsigned_accounts: 1,
+                },
+                signer_algorithms: vec![SECP256R1_ALGORITHM_ID],
+                config: TransactionConfig::default(),
+                lifetime_specifier: Hash::new_unique(),
+                account_keys: vec![payer.pubkey(), Address::new_unique()],
+                instructions: vec![CompiledInstruction {
+                    program_id_index: 1,
+                    accounts: vec![0],
+                    data: vec![1, 2, 3],
+                }],
+                carried_keys: vec![payer.compressed_pubkey()],
+            }
+        }
+
+        #[test]
+        fn v2_wire_roundtrip_and_golden_layout() {
+            let payer = Secp256r1Keypair::new();
+            let message = p256_paid_message(&payer);
+            let message_bytes = VersionedMessage::V2(message.clone()).serialize();
+
+            let tx =
+                VersionedTransaction::try_new(VersionedMessage::V2(message), &[&payer]).unwrap();
+            tx.sanitize().unwrap();
+            assert_eq!(tx.version(), TransactionVersion::Number(2));
+
+            // Golden layout: [message bytes (first byte = 130)][signatures...].
+            let serialized = wincode::serialize(&tx).unwrap();
+            assert_eq!(serialized[0], V2_PREFIX);
+            assert_eq!(serialized[0], 130);
+            assert_eq!(&serialized[..message_bytes.len()], &message_bytes[..]);
+            assert_eq!(
+                &serialized[message_bytes.len()..],
+                tx.signatures[0].as_ref()
+            );
+
+            let deserialized: VersionedTransaction = wincode::deserialize(&serialized).unwrap();
+            assert_eq!(deserialized, tx);
+        }
+
+        #[test]
+        fn v2_all_ed25519_signers_roundtrip_and_verify() {
+            let payer = Keypair::new();
+            let message = v2::Message {
+                header: MessageHeader {
+                    num_required_signatures: 1,
+                    num_readonly_signed_accounts: 0,
+                    num_readonly_unsigned_accounts: 1,
+                },
+                signer_algorithms: vec![ED25519_ALGORITHM_ID],
+                config: TransactionConfig::default(),
+                lifetime_specifier: Hash::new_unique(),
+                account_keys: vec![payer.pubkey(), Address::new_unique()],
+                instructions: vec![CompiledInstruction {
+                    program_id_index: 1,
+                    accounts: vec![0],
+                    data: vec![],
+                }],
+                carried_keys: vec![],
+            };
+
+            let tx =
+                VersionedTransaction::try_new(VersionedMessage::V2(message), &[&payer]).unwrap();
+            tx.sanitize().unwrap();
+            assert_eq!(tx.verify_with_results(), vec![true]);
+
+            let serialized = wincode::serialize(&tx).unwrap();
+            let deserialized: VersionedTransaction = wincode::deserialize(&serialized).unwrap();
+            assert_eq!(deserialized, tx);
+        }
+
+        #[test]
+        fn v2_p256_sign_and_verify_end_to_end() {
+            let payer = Secp256r1Keypair::new();
+            let message = p256_paid_message(&payer);
+            let tx =
+                VersionedTransaction::try_new(VersionedMessage::V2(message), &[&payer]).unwrap();
+
+            assert_eq!(tx.verify_with_results(), vec![true]);
+            tx.verify_and_hash_message().unwrap();
+
+            // Tampering with the message (lifetime specifier) invalidates the
+            // signature.
+            let mut tampered = tx;
+            match &mut tampered.message {
+                VersionedMessage::V2(message) => {
+                    message.lifetime_specifier = Hash::new_unique();
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(tampered.verify_with_results(), vec![false]);
+        }
+
+        #[test]
+        fn v2_address_key_binding_enforced() {
+            // The account key claims the victim's derived address, but the
+            // message carries the attacker's key with the attacker's valid
+            // signature: the binding check must reject it.
+            let victim = Secp256r1Keypair::new();
+            let attacker = Secp256r1Keypair::new();
+
+            let mut message = p256_paid_message(&attacker);
+            message.account_keys[0] = victim.pubkey();
+            let message_bytes = VersionedMessage::V2(message.clone()).serialize();
+
+            let tx = VersionedTransaction {
+                signatures: vec![attacker.sign_message(&message_bytes)],
+                message: VersionedMessage::V2(message),
+            };
+            assert_eq!(tx.verify_with_results(), vec![false]);
+        }
+
+        #[test]
+        fn v2_mixed_signers_verify() {
+            let ed_payer = Keypair::new();
+            let p256_signer = Secp256r1Keypair::new();
+
+            let message = v2::Message {
+                header: MessageHeader {
+                    num_required_signatures: 2,
+                    num_readonly_signed_accounts: 0,
+                    num_readonly_unsigned_accounts: 1,
+                },
+                signer_algorithms: vec![ED25519_ALGORITHM_ID, SECP256R1_ALGORITHM_ID],
+                config: TransactionConfig::default(),
+                lifetime_specifier: Hash::new_unique(),
+                account_keys: vec![
+                    ed_payer.pubkey(),
+                    p256_signer.pubkey(),
+                    Address::new_unique(),
+                ],
+                instructions: vec![CompiledInstruction {
+                    program_id_index: 2,
+                    accounts: vec![0, 1],
+                    data: vec![42],
+                }],
+                carried_keys: vec![p256_signer.compressed_pubkey()],
+            };
+
+            let signers: Vec<&dyn Signer> = vec![&ed_payer, &p256_signer];
+            let tx =
+                VersionedTransaction::try_new(VersionedMessage::V2(message), &signers).unwrap();
+            tx.sanitize().unwrap();
+            assert_eq!(tx.verify_with_results(), vec![true, true]);
+
+            // Swapping the signatures misaligns them with their signers.
+            let mut swapped = tx;
+            swapped.signatures.swap(0, 1);
+            assert_eq!(swapped.verify_with_results(), vec![false, false]);
+        }
+
+        #[test]
+        fn v2_offline_signing() {
+            // The carried key is part of the signed message bytes, so the
+            // message is fully determined before signing: an offline signer
+            // can produce the signature independently and it slots in
+            // positionally.
+            //
+            // Note: `solana_presigner::Presigner` cannot hold a secp256r1
+            // signature — it re-verifies its stored signature as ed25519
+            // before releasing it — so the offline signature is placed
+            // directly. (An algorithm-aware presigner is follow-up work.)
+            let payer = Secp256r1Keypair::new();
+            let ed_signer = Keypair::new();
+            let message = v2::Message {
+                header: MessageHeader {
+                    num_required_signatures: 2,
+                    num_readonly_signed_accounts: 0,
+                    num_readonly_unsigned_accounts: 1,
+                },
+                signer_algorithms: vec![SECP256R1_ALGORITHM_ID, ED25519_ALGORITHM_ID],
+                config: TransactionConfig::default(),
+                lifetime_specifier: Hash::new_unique(),
+                account_keys: vec![payer.pubkey(), ed_signer.pubkey(), Address::new_unique()],
+                instructions: vec![CompiledInstruction {
+                    program_id_index: 2,
+                    accounts: vec![0, 1],
+                    data: vec![],
+                }],
+                carried_keys: vec![payer.compressed_pubkey()],
+            };
+            let message_bytes = VersionedMessage::V2(message.clone()).serialize();
+
+            // The p256 signer signs offline; the ed25519 co-signer uses the
+            // Presigner flow, which still works for ed25519 signers of a V2
+            // transaction.
+            let offline_signature = payer.sign_message(&message_bytes);
+            let ed_signature = ed_signer.sign_message(&message_bytes);
+            let ed_presigner = Presigner::new(&ed_signer.pubkey(), &ed_signature);
+            assert_eq!(
+                ed_presigner.try_sign_message(&message_bytes).unwrap(),
+                ed_signature
+            );
+
+            let tx = VersionedTransaction {
+                signatures: vec![offline_signature, ed_signature],
+                message: VersionedMessage::V2(message),
+            };
+            tx.sanitize().unwrap();
+            assert_eq!(tx.verify_with_results(), vec![true, true]);
+        }
+
+        #[test]
+        fn v2_high_s_malleated_signature_rejected() {
+            let payer = Secp256r1Keypair::new();
+            let message = p256_paid_message(&payer);
+            let tx =
+                VersionedTransaction::try_new(VersionedMessage::V2(message), &[&payer]).unwrap();
+            assert_eq!(tx.verify_with_results(), vec![true]);
+
+            // Malleate: s -> n - s (big-endian byte subtraction), the valid
+            // ECDSA sibling that low-S enforcement must reject.
+            const SECP256R1_ORDER: [u8; 32] = [
+                0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                0xFF, 0xFF, 0xBC, 0xE6, 0xFA, 0xAD, 0xA7, 0x17, 0x9E, 0x84, 0xF3, 0xB9, 0xCA, 0xC2,
+                0xFC, 0x63, 0x25, 0x51,
+            ];
+            let mut signature: [u8; 64] = tx.signatures[0].as_ref().try_into().unwrap();
+            let mut borrow = 0i16;
+            for i in (0..32).rev() {
+                let diff = i16::from(SECP256R1_ORDER[i]) - i16::from(signature[32 + i]) - borrow;
+                let (diff, new_borrow) = if diff < 0 { (diff + 256, 1) } else { (diff, 0) };
+                signature[32 + i] = diff as u8;
+                borrow = new_borrow;
+            }
+            assert_eq!(borrow, 0, "s must be below the curve order");
+
+            let mut malleated = tx;
+            malleated.signatures[0] = Signature::from(signature);
+            assert_eq!(malleated.verify_with_results(), vec![false]);
+        }
+
+        #[test]
+        fn v2_sanitize_rejects_signature_count_mismatch() {
+            let payer = Secp256r1Keypair::new();
+            let message = p256_paid_message(&payer);
+
+            let tx = VersionedTransaction {
+                signatures: vec![],
+                message: VersionedMessage::V2(message),
+            };
+            assert!(tx.sanitize().is_err());
         }
     }
 }
