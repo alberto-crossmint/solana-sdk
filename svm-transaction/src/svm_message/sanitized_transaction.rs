@@ -19,6 +19,10 @@ impl SVMStaticMessage for SanitizedTransaction {
         SVMStaticMessage::num_transaction_signatures(SanitizedTransaction::message(self))
     }
 
+    fn num_secp256r1_transaction_signatures(&self) -> u64 {
+        SVMStaticMessage::num_secp256r1_transaction_signatures(SanitizedTransaction::message(self))
+    }
+
     fn num_write_locks(&self) -> u64 {
         SVMStaticMessage::num_write_locks(SanitizedTransaction::message(self))
     }
