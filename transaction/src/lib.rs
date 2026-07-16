@@ -147,6 +147,8 @@ pub use {
 
 #[cfg(feature = "std")]
 pub mod sanitized;
+#[cfg(feature = "verify")]
+pub(crate) mod signer_verify;
 pub mod simple_vote_transaction_checker;
 pub mod versioned;
 
