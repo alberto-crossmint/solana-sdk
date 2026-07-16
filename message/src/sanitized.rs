@@ -389,6 +389,14 @@ impl SanitizedMessage {
             ..TransactionSignatureDetails::default()
         };
 
+        // V2 messages tag each transaction-level signer with its algorithm;
+        // count the secp256r1 signers (a subset of
+        // `num_transaction_signatures`) so they can be priced separately.
+        if let SanitizedMessage::V2(cached_msg) = self {
+            transaction_signature_details.num_secp256r1_transaction_signatures =
+                cached_msg.message.num_carried_keys() as u64;
+        }
+
         // counting the number of pre-processor operations separately
         for (program_id, instruction) in self.program_instructions_iter() {
             if secp256k1_program::check_id(program_id) {
@@ -427,6 +435,7 @@ pub struct TransactionSignatureDetails {
     num_secp256k1_instruction_signatures: u64,
     num_ed25519_instruction_signatures: u64,
     num_secp256r1_instruction_signatures: u64,
+    num_secp256r1_transaction_signatures: u64,
 }
 
 impl TransactionSignatureDetails {
@@ -441,6 +450,31 @@ impl TransactionSignatureDetails {
             num_secp256k1_instruction_signatures,
             num_ed25519_instruction_signatures,
             num_secp256r1_instruction_signatures,
+            num_secp256r1_transaction_signatures: 0,
+        }
+    }
+
+    /// Like [`Self::new`], additionally recording how many of the
+    /// transaction-level signatures belong to native secp256r1 (V2) signers.
+    ///
+    /// `num_secp256r1_transaction_signatures` is a **subset** of
+    /// `num_transaction_signatures` — it is deliberately not added to
+    /// [`Self::total_signatures`], which would double-count it. It exists so
+    /// the cost model can price secp256r1 transaction signatures above
+    /// ed25519 ones.
+    pub const fn new_with_secp256r1_transaction_signatures(
+        num_transaction_signatures: u64,
+        num_secp256k1_instruction_signatures: u64,
+        num_ed25519_instruction_signatures: u64,
+        num_secp256r1_instruction_signatures: u64,
+        num_secp256r1_transaction_signatures: u64,
+    ) -> Self {
+        Self {
+            num_transaction_signatures,
+            num_secp256k1_instruction_signatures,
+            num_ed25519_instruction_signatures,
+            num_secp256r1_instruction_signatures,
+            num_secp256r1_transaction_signatures,
         }
     }
 
@@ -470,6 +504,15 @@ impl TransactionSignatureDetails {
     /// return the number of secp256r1 instruction signatures
     pub fn num_secp256r1_instruction_signatures(&self) -> u64 {
         self.num_secp256r1_instruction_signatures
+    }
+
+    /// return the number of transaction-level signatures that belong to
+    /// native secp256r1 (V2) signers
+    ///
+    /// This is a subset of [`Self::num_transaction_signatures`], not an
+    /// additional count.
+    pub fn num_secp256r1_transaction_signatures(&self) -> u64 {
+        self.num_secp256r1_transaction_signatures
     }
 }
 
@@ -697,6 +740,45 @@ mod tests {
         assert_eq!(2, signature_details.num_secp256k1_instruction_signatures);
         // expect 5 ed25519 instruction signatures from mock_ed25519_instr
         assert_eq!(5, signature_details.num_ed25519_instruction_signatures);
+        // legacy messages have no native secp256r1 transaction signatures
+        assert_eq!(0, signature_details.num_secp256r1_transaction_signatures);
+    }
+
+    #[test]
+    fn test_get_signature_details_v2_native_secp256r1_signers() {
+        use crate::v2::{ED25519_ALGORITHM_ID, SECP256R1_ALGORITHM_ID};
+
+        // signer 0 = secp256r1 (fee payer), signer 1 = ed25519, account 2 = program
+        let message = crate::v2::Message {
+            header: MessageHeader {
+                num_required_signatures: 2,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            signer_algorithms: vec![SECP256R1_ALGORITHM_ID, ED25519_ALGORITHM_ID],
+            account_keys: vec![
+                Address::new_unique(),
+                Address::new_unique(),
+                Address::new_unique(),
+            ],
+            instructions: vec![crate::compiled_instruction::CompiledInstruction {
+                program_id_index: 2,
+                accounts: vec![0, 1],
+                data: vec![],
+            }],
+            carried_keys: vec![[3u8; crate::v2::SECP256R1_CARRIED_KEY_SIZE]],
+            ..crate::v2::Message::default()
+        };
+        message.sanitize().unwrap();
+        let message = SanitizedMessage::V2(crate::v2::CachedMessage::new(message, &HashSet::new()));
+
+        let signature_details = message.get_signature_details();
+        assert_eq!(2, signature_details.num_transaction_signatures());
+        // the secp256r1 signer is counted as a subset of the transaction
+        // signatures...
+        assert_eq!(1, signature_details.num_secp256r1_transaction_signatures());
+        // ...and must not inflate the total (no double counting)
+        assert_eq!(2, signature_details.total_signatures());
     }
 
     #[test]

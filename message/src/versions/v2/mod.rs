@@ -6,13 +6,16 @@ mod error;
 mod message;
 
 // V2 inherits V1's caps and instruction encoding (SIMD-0385) unchanged.
-pub use crate::v1::{
-    WireInstructionHeader, MAX_ADDRESSES, MAX_INSTRUCTIONS, MAX_SIGNATURES, MAX_TRANSACTION_SIZE,
-    SIGNATURE_SIZE,
-};
 #[cfg(feature = "std")]
 pub use cached::*;
-pub use {error::*, message::*};
+pub use {
+    crate::v1::{
+        WireInstructionHeader, MAX_ADDRESSES, MAX_INSTRUCTIONS, MAX_SIGNATURES,
+        MAX_TRANSACTION_SIZE, SIGNATURE_SIZE,
+    },
+    error::*,
+    message::*,
+};
 
 /// Version byte for V2 messages (decimal 130).
 pub const V2_PREFIX: u8 = MESSAGE_VERSION_PREFIX | 2;

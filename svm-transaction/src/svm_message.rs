@@ -38,6 +38,15 @@ pub trait SVMStaticMessage {
     fn num_secp256r1_signatures(&self) -> u64 {
         default_precompile_signature_count(&secp256r1_program::ID, self.program_instructions_iter())
     }
+    /// Return the number of transaction-level signatures that belong to
+    /// native secp256r1 (V2) signers.
+    ///
+    /// This is a subset of [`Self::num_transaction_signatures`], not an
+    /// additional count. Legacy, V0 and V1 messages have only ed25519
+    /// transaction signatures, hence the default of zero.
+    fn num_secp256r1_transaction_signatures(&self) -> u64 {
+        0
+    }
 
     /// Returns the number of requested write-locks in this message.
     /// This does not consider if write-locks are demoted.

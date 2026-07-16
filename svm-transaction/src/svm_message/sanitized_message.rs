@@ -16,11 +16,19 @@ impl SVMStaticMessage for SanitizedMessage {
             SanitizedMessage::Legacy(_) => TransactionVersion::LEGACY,
             SanitizedMessage::V0(_) => TransactionVersion::Number(0),
             SanitizedMessage::V1(_) => TransactionVersion::Number(1),
+            SanitizedMessage::V2(_) => TransactionVersion::Number(2),
         }
     }
 
     fn num_transaction_signatures(&self) -> u64 {
         u64::from(self.header().num_required_signatures)
+    }
+
+    fn num_secp256r1_transaction_signatures(&self) -> u64 {
+        match self {
+            SanitizedMessage::V2(cached_msg) => cached_msg.message.num_carried_keys() as u64,
+            _ => 0,
+        }
     }
 
     fn num_write_locks(&self) -> u64 {
